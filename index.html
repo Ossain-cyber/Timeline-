@@ -1,0 +1,449 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Earth Timeline — Hertz 🐇</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+
+<style>
+  :root{
+    --bg:#071224; --panel:#0f2236; --muted:#9fbbe0; --accent:#2db4ff;
+  }
+  html,body{height:100%; margin:0; font-family:Inter,system-ui,Segoe UI,Roboto,Helvetica,Arial; background:var(--bg); color:#eaf4ff;}
+  .top {display:flex; gap:12px; align-items:center; padding:12px; background:linear-gradient(180deg,#071524,#07182b); flex-wrap:wrap;}
+  h1{margin:0; font-size:18px;}
+  .meta{color:var(--muted); font-size:13px;}
+  .controls{display:flex; gap:8px; align-items:center; margin-left:auto; flex-wrap:wrap;}
+  select,input[type=range],button{padding:8px;border-radius:8px;border:none;background:#0b2a44;color:#eaf4ff}
+  button{cursor:pointer}
+  #map{height:74vh; border-top:1px solid rgba(255,255,255,0.03)}
+  .year-bubble{background:#062634;padding:6px 10px;border-radius:8px;font-weight:700}
+  .footer{padding:10px; text-align:center; color:var(--muted); font-size:13px; background:#041016}
+  @media (max-width:780px){ .controls{width:100%; gap:6px} .top{flex-direction:column; align-items:flex-start} }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <h1>Earth Timeline</h1>
+      <div class="meta">Interactive world timeline — zoomable, panable, and loads extra countries on demand.</div>
+    </div>
+
+    <div class="controls" role="region" aria-label="timeline controls">
+      <label for="countrySelect">Country:
+        <select id="countrySelect" aria-label="Choose country"></select>
+      </label>
+
+      <label>Year:
+        <span class="year-bubble" id="yearBubble">—</span>
+      </label>
+
+      <input id="yearSlider" type="range" min="0" max="100" value="0" style="width:240px" aria-label="Timeline year slider"/>
+
+      <button id="playBtn" title="Play/pause timeline">▶ Play</button>
+      <button id="resetBtn" title="Reset view">🌐 Reset View</button>
+    </div>
+  </div>
+
+  <div id="map" role="application" aria-label="Earth timeline map"></div>
+
+  <div class="footer" id="footer">
+    © 2025 Hertz • 🐇 • Contact: +2349058562478 for better websites • Made by Hussain
+  </div>
+
+<!-- Leaflet JS -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+
+<script>
+/* Earth Timeline (single-file)
+   - Starter countries embedded (lightweight simplified polygons).
+   - Additional countries loaded on demand (fetched from datasets/geo-countries repo).
+   - Fetched results are cached.
+   - Uses canvas renderer for fetched GeoJSON for better performance.
+   - Footer shows brand "Hertz", rabbit emoji, placeholder contact, and "Made by Hussain".
+*/
+
+// Timeline years
+const YEARS = [-19, 1, 500, 1500, 1800, 1900, 1950, 2000, 2025];
+
+// Starter (embedded) simplified polygons — tiny, simplified shapes for instant load
+const STARTER_COUNTRIES = {
+  "Egypt": {
+    capital: [30.0444,31.2357],
+    eras: [
+      { year:-19, bbox:[[30.5,24.0],[30.5,36.0],[21.0,36.0],[21.0,24.0]] },
+      { year:2025, bbox:[[36,20],[36,37],[18,37],[18,20]] }
+    ]
+  },
+  "China": {
+    capital: [39.9042,116.4074],
+    eras: [
+      { year:-19, bbox:[[55,73],[55,134],[15,134],[15,73]] },
+      { year:2025, bbox:[[55,73],[55,134],[15,134],[15,73]] }
+    ]
+  },
+  "Nigeria": {
+    capital: [9.0765,7.3986],
+    eras: [
+      { year:-19, bbox:[[14,-8],[14,14],[4,14],[4,-8]] },
+      { year:2025, bbox:[[16,-8],[16,14],[3,14],[3,-8]] }
+    ]
+  },
+  "United States of America": {
+    capital: [38.9072,-77.0369],
+    eras: [
+      { year:-19, bbox:[[72,-170],[72,-50],[15,-50],[15,-170]] },
+      { year:2025, bbox:[[72,-170],[72,-50],[15,-50],[15,-170]] }
+    ]
+  },
+  "India": {
+    capital: [28.6139,77.2090],
+    eras: [
+      { year:-19, bbox:[[35,68],[35,90],[7,90],[7,68]] },
+      { year:2025, bbox:[[37,68],[37,97],[6,97],[6,68]] }
+    ]
+  }
+};
+
+// List of all countries offered in the dropdown (starter + lazy ones)
+const ALL_COUNTRIES = [
+  "Egypt","China","Nigeria","United States of America","India",
+  "France","United Kingdom","Germany","Russia","Brazil","Japan","Mexico","South Africa","Turkey","Italy"
+];
+
+// Map of cached country polygons (GeoJSON Feature) for dynamic fetch or embedded starter
+const countryCache = new Map(); // key: country name -> { feature:GeoJSONFeature|null, source:'starter'|'fetched' }
+
+// Put starters into cache as simplified polygons (converted to GeoJSON Feature)
+function bboxToFeature(name, bbox) {
+  const coords = bbox.map(p => [p[1], p[0]]);
+  if(coords.length === 0) return null;
+  if(coords[0][0] !== coords[coords.length-1][0] || coords[0][1] !== coords[coords.length-1][1]) coords.push(coords[0]);
+  return {
+    type: "Feature",
+    properties: { ADMIN: name },
+    geometry: { type: "Polygon", coordinates: [ coords ] }
+  };
+}
+for(const name in STARTER_COUNTRIES) {
+  const c = STARTER_COUNTRIES[name];
+  // use the most recent era bbox as the display polygon
+  const latest = c.eras[c.eras.length - 1];
+  const f = bboxToFeature(name, latest.bbox);
+  if(f) countryCache.set(name, { feature: f, source: 'starter', capital: c.capital, eras: c.eras });
+}
+
+// GeoJSON repo URL (we will fetch only when needed)
+const GEOJSON_URL = "https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson";
+
+// UI and map setup
+const map = L.map('map', { worldCopyJump:true }).setView([20,0], 2);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '© OpenStreetMap contributors' }).addTo(map);
+
+// Layers
+const baseWorldLayer = L.geoJSON(null, { style: { color:'#0b2a44', weight:1, fillOpacity:0.25 } }).addTo(map); // optional faint world after we fetch parts
+const highlightLayer = L.geoJSON(null, { style: { color:'#ffb86b', weight:2, fillOpacity:0.12 }, renderer: L.canvas() }).addTo(map);
+const capitalLayer = L.layerGroup().addTo(map);
+const influenceLayer = L.layerGroup().addTo(map);
+
+// UI elements
+const countrySelect = document.getElementById('countrySelect');
+const yearSlider = document.getElementById('yearSlider');
+const yearBubble = document.getElementById('yearBubble');
+const playBtn = document.getElementById('playBtn');
+const resetBtn = document.getElementById('resetBtn');
+
+// Populate dropdown (show all options, but only first N are loaded)
+ALL_COUNTRIES.forEach(name => {
+  const opt = document.createElement('option');
+  opt.value = name; opt.textContent = name;
+  countrySelect.appendChild(opt);
+});
+
+// Pre-select starter country
+countrySelect.value = ALL_COUNTRIES[0];
+
+// Simple utilities
+function sliderToIndex(v){ return Math.round((v/100)*(YEARS.length-1)); }
+function indexToSlider(i){ return Math.round((i/(YEARS.length-1))*100); }
+function formatYear(y){ return y < 0 ? `${Math.abs(y)} BC` : `${y} AD`; }
+function n(x){ return x.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ","); }
+
+// Demo population multipliers per era (illustrative)
+const DEMO_POP = [0.8,1.0,1.2,1.6,2.0,2.5,3.0,4.5,5.0];
+
+// Fetch whole GeoJSON once on first demand (we only fetch it when the user selects a lazy country)
+let geoJsonFetched = false;
+let geoJsonData = null;
+async function fetchWorldGeoJSONIfNeeded() {
+  if(geoJsonFetched) return;
+  geoJsonFetched = true;
+  try{
+    const res = await fetch(GEOJSON_URL);
+    if(!res.ok) throw new Error('Failed to fetch');
+    geoJsonData = await res.json();
+    // Optionally fill the faint world layer with simplified features for aesthetics (we won't render all if heavy)
+    // But to keep things light, we won't add them all — only use geoJsonData to extract specific countries when requested.
+  } catch(e){
+    console.warn('GeoJSON fetch failed:', e);
+    geoJsonData = null;
+  }
+}
+
+// Extract feature from fetched geojson by ADMIN/name (exact match preferred)
+function findFeatureInGeojson(name){
+  if(!geoJsonData) return null;
+  const features = geoJsonData.features || [];
+  let f = features.find(fe => {
+    const admin = (fe.properties && (fe.properties.ADMIN || fe.properties.name || fe.properties.NAME)) || "";
+    return admin === name;
+  });
+  if(!f){
+    // fallback: try case-insensitive includes of first token
+    const token = name.split(' ')[0].toLowerCase();
+    f = features.find(fe => {
+      const admin = (fe.properties && (fe.properties.ADMIN || fe.properties.name || fe.properties.NAME) || "").toString().toLowerCase();
+      return admin.includes(token);
+    });
+  }
+  return f || null;
+}
+
+// Render selected country (highlight + capital + influence)
+async function renderSelection() {
+  const countryName = countrySelect.value;
+  const idx = sliderToIndex(Number(yearSlider.value));
+  const year = YEARS[idx];
+  yearBubble.textContent = formatYear(year);
+
+  // If feature cached, use it; otherwise fetch world geojson (once) and extract
+  let cached = countryCache.get(countryName);
+  if(cached && cached.feature) {
+    drawCountry(cached, idx, countryName);
+    return;
+  }
+
+  // If cached but has no feature yet (maybe we stored meta), attempt to fetch
+  await fetchWorldGeoJSONIfNeeded();
+
+  if(geoJsonData) {
+    const feature = findFeatureInGeojson(countryName);
+    if(feature) {
+      // store in cache (clone to avoid mutating original)
+      countryCache.set(countryName, { feature: feature, source:'fetched', capital: cached && cached.capital ? cached.capital : null, eras: cached && cached.eras ? cached.eras : null });
+      drawCountry({ feature: feature, capital: cached && cached.capital ? cached.capital : null, eras: cached && cached.eras ? cached.eras : null }, idx, countryName);
+      return;
+    }
+  }
+
+  // Last resort: if nothing found, but we had starter meta (capital/eras), draw from meta (fallback polygon created from bbox)
+  if(cached && cached.eras) {
+    // already created a starter-like polygon stored earlier
+    drawCountry(cached, idx, countryName);
+    return;
+  }
+
+  // If absolutely nothing, clear highlight + show message in console
+  highlightLayer.clearLayers();
+  capitalLayer.clearLayers();
+  influenceLayer.clearLayers();
+  console.warn('No polygon found for', countryName);
+}
+
+// Draws a country from a cached object {feature, capital, eras}
+function drawCountry(cacheObj, eraIdx, countryName) {
+  highlightLayer.clearLayers();
+  capitalLayer.clearLayers();
+  influenceLayer.clearLayers();
+
+  // Feature might be a full GeoJSON Feature or null
+  if(cacheObj.feature) {
+    // Use canvas renderer for fetched shapes to remain fast
+    const layer = L.geoJSON(cacheObj.feature, { style: { color:'#ffb86b', weight:2, fillOpacity:0.12 }, renderer: L.canvas() });
+    layer.addTo(highlightLayer);
+    // if the shape is off-screen, gently pan to center (but do not auto-zoom)
+    try {
+      const bounds = L.geoJSON(cacheObj.feature).getBounds();
+      if(bounds.isValid && !map.getBounds().contains(bounds)) {
+        map.panTo(bounds.getCenter(), { animate:true });
+      }
+    } catch(e){}
+  }
+
+  // Capital: use cached capital if present; otherwise try to infer from feature props (not guaranteed)
+  let capital = (cacheObj.capital || null);
+  if(!capital && cacheObj.feature && cacheObj.feature.properties) {
+    // some fetched GeoJSONs do not include capital coords; we leave it null
+  }
+
+  // If we still don't have capital but we have a STARTER entry fallback (rare), use that
+  if(!capital && STARTER_COUNTRIES[countryName] && STARTER_COUNTRIES[countryName].capital) capital = STARTER_COUNTRIES[countryName].capital;
+
+  if(capital) {
+    const marker = L.circleMarker(capital, { radius:6, fillColor:'#fff', color:'#003d66', weight:2, fillOpacity:1 }).addTo(capitalLayer);
+    marker.bindPopup(`<b>${countryName}</b><br>${formatYear(YEARS[eraIdx])} (demo)`);
+    marker.openPopup();
+
+    // Influence circle: visual scaling using DEMO_POP
+    const popMultiplier = DEMO_POP[eraIdx] || 1.0;
+    // Choose a base radius that looks good on map; scale with multiplier and sqrt to avoid explosion
+    const baseMeters = 80000; // tweakable
+    const radius = Math.sqrt(1e6 * popMultiplier) * 0.8 * baseMeters / 1000; // tuned for display
+    L.circle(capital, { radius: radius, weight:1, fillOpacity:0.06, color:'#ffb86b' }).addTo(influenceLayer);
+  }
+
+  // If no feature but we have eras with bbox (starter meta), draw that polygon instead
+  if(!cacheObj.feature && cacheObj.eras) {
+    const era = cacheObj.eras[Math.min(eraIdx, cacheObj.eras.length - 1)];
+    if(era && era.bbox) {
+      const poly = bboxToFeature(countryName, era.bbox);
+      if(poly) L.geoJSON(poly, { style: { color:'#ffb86b', weight:2, fillOpacity:0.12 }, renderer:L.canvas() }).addTo(highlightLayer);
+      // pan slightly if offscreen
+      try {
+        const bounds = L.geoJSON(poly).getBounds();
+        if(bounds.isValid && !map.getBounds().contains(bounds)) map.panTo(bounds.getCenter(), {animate:true});
+      }catch(e){}
+    }
+  }
+}
+
+// Convert bbox array [[lat,lng], ...] to geojson feature (helper)
+function bboxToFeature(name, bbox){
+  const coords = bbox.map(p => [p[1], p[0]]);
+  if(coords.length === 0) return null;
+  if(coords[0][0] !== coords[coords.length-1][0] || coords[0][1] !== coords[coords.length-1][1]) coords.push(coords[0]);
+  return { type:'Feature', properties: { ADMIN: name }, geometry: { type:'Polygon', coordinates: [ coords ] } };
+}
+
+// Event handlers
+yearSlider.addEventListener('input', ()=> renderSelection());
+countrySelect.addEventListener('change', async () => {
+  // On selection of a lazy country, we will fetch world geojson once and extract that country
+  const name = countrySelect.value;
+  if(countryCache.has(name)) {
+    // cached, quick draw
+    renderSelection();
+    return;
+  }
+  // If not cached and available in STARTER_COUNTRIES, it's already in initial cache; otherwise attempt to fetch on demand
+  if(!countryCache.has(name)) {
+    // mark as placeholder so we don't re-request multiple times; store null feature until fetched
+    countryCache.set(name, { feature: null, source:'placeholder', capital: null, eras: null });
+  }
+  await renderSelection();
+});
+
+// Play/pause logic
+let playing = false, playTimer = null;
+playBtn.addEventListener('click', ()=> {
+  if(!playing) {
+    playing = true; playBtn.textContent = '⏸ Pause';
+    let idx = sliderToIndex(Number(yearSlider.value));
+    playTimer = setInterval(()=> {
+      idx = (idx + 1) % YEARS.length;
+      yearSlider.value = indexToSlider(idx);
+      renderSelection();
+    }, 900);
+  } else {
+    playing = false; playBtn.textContent = '▶ Play';
+    clearInterval(playTimer);
+  }
+});
+function sliderToIndex(v){ return Math.round((v/100)*(YEARS.length-1)); }
+function indexToSlider(i){ return Math.round((i/(YEARS.length-1))*100); }
+
+// Reset view
+resetBtn.addEventListener('click', ()=> map.setView([20,0], 2));
+
+// Clicking map: try to pick a country (point-in-polygon) and add/select it
+map.on('click', async (evt) => {
+  // If we have geoJsonData loaded already, try to find which feature contains the point and add it to select list
+  if(!geoJsonData) {
+    // fetch on demand but do not block UI too long
+    await fetchWorldGeoJSONIfNeeded();
+  }
+  if(!geoJsonData) return;
+  // Find feature containing point
+  const latlng = evt.latlng;
+  // crude approach: iterate through features (ok for one-off click; if slow we can optimize)
+  for(const fe of geoJsonData.features || []) {
+    try {
+      if(leafletPIPContains(fe, latlng)) {
+        const name = fe.properties && (fe.properties.ADMIN || fe.properties.name || fe.properties.NAME) || null;
+        if(!name) continue;
+        // if not present in dropdown, append it
+        if(!Array.from(countrySelect.options).some(o => o.value === name)) {
+          const opt = document.createElement('option'); opt.value = name; opt.textContent = name;
+          countrySelect.appendChild(opt);
+        }
+        // cache feature and render
+        countryCache.set(name, { feature: fe, source:'fetched', capital: null, eras: null });
+        countrySelect.value = name;
+        await renderSelection();
+        return;
+      }
+    } catch(e){}
+  }
+});
+
+// Point-in-polygon helpers (ray-casting) — same as earlier
+function leafletPIPContains(feature, latlng){
+  if(!feature || !feature.geometry) return false;
+  const geom = feature.geometry;
+  const pt = [latlng.lng, latlng.lat];
+  if(geom.type === 'Polygon') return pipInRings(pt, geom.coordinates);
+  if(geom.type === 'MultiPolygon') return geom.coordinates.some(rings => pipInRings(pt, rings));
+  return false;
+}
+function pipInRings(pt, rings){
+  for(const ring of rings) if(pointInPolygon(pt, ring)) return true;
+  return false;
+}
+function pointInPolygon(point, vs){
+  const x = point[0], y = point[1];
+  let inside = false;
+  for (let i = 0, j = vs.length - 1; i < vs.length; j = i++) {
+    const xi = vs[i][0], yi = vs[i][1];
+    const xj = vs[j][0], yj = vs[j][1];
+    const intersect = ((yi > y) !== (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 0.0) + xi);
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+// Initial render: show first starter country and draw visible starter polygons
+(async function init(){
+  // Add starter polygons to highlight layer for immediate UX (not heavy)
+  for(const name of Object.keys(STARTER_COUNTRIES)) {
+    const meta = STARTER_COUNTRIES[name];
+    const latest = meta.eras[meta.eras.length - 1];
+    const feat = bboxToFeature(name, latest.bbox);
+    // ensure cached (already set earlier) but also draw faint outline
+    if(feat) {
+      L.geoJSON(feat, { style: { color:'#1f7bd6', weight:1, fillOpacity:0.06 }, renderer: L.canvas() }).addTo(baseWorldLayer);
+    }
+  }
+
+  // Initial selection render
+  await renderSelection();
+
+  // Add small year labels under slider
+  (function addLabels(){
+    const parent = yearSlider.parentElement;
+    const row = document.createElement('div');
+    row.style.display = 'flex'; row.style.justifyContent = 'space-between'; row.style.width = yearSlider.style.width || '240px';
+    row.style.marginTop = '6px';
+    YEARS.forEach(y => {
+      const el = document.createElement('span');
+      el.style.fontSize='11px'; el.style.color='#9fbbe0'; el.textContent = y < 0 ? `${Math.abs(y)}BC` : `${y}`;
+      row.appendChild(el);
+    });
+    parent.appendChild(row);
+  })();
+})();
+
+</script>
+</body>
+</html>
